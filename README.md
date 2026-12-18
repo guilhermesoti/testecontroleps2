@@ -3,6 +3,10 @@
 Programa (ELF) para a bancada da assistência: mostra os **dois controles** na tela, com cada botão
 acendendo, e testa os **memory cards** dos dois slots.
 
+![Testador rodando no PS2 de verdade (foto da placa de captura)](captura_ps2_real.jpg)
+
+**Download:** pegue o `testador_ps2.elf` na [página de releases](https://github.com/guilhermesoti/testecontroleps2/releases/latest).
+
 ## O que testa
 
 **Controles (porta 1 e porta 2)**
