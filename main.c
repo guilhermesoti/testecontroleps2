@@ -174,6 +174,7 @@ static void cria_fonte(void)
 {
     u32 *px = memalign(128, 128 * 128 * 4);
     int c, r, b;
+    if (!px) { printf("testador: sem memoria para a fonte\n"); SleepThread(); }
     memset(px, 0, 128 * 128 * 4);
     for (c = 0; c < 256; c++) {
         int gx = (c & 15) * 8, gy = (c >> 4) * 8;
@@ -263,7 +264,7 @@ static void texto(float x, float y, float sx, float sy, u32 rgb, const char *s)
         p = (const u8 *)s;
         while (*p) {
             int c = *p++, base = c, ac = 0, alto = 0;
-            if (c >= 0xC0 && (*p & 0xC0) == 0x80) {          /* UTF-8 de 2 bytes */
+            if (c >= 0xC2 && c <= 0xDF && (*p & 0xC0) == 0x80) {   /* UTF-8 de 2 bytes */
                 int l1 = ((c & 0x1F) << 6) | (*p++ & 0x3F);
                 decompoe(l1, &base, &ac, &alto);
             } else if (c >= 0x80) {
@@ -406,11 +407,12 @@ static void le_porta(int i)
         p->tem_pressao = p->tem_dualshock = p->tem_motor = 0;
         p->act[0] = p->act[1] = 0;
         p->pressao_reentradas = 0;
+        p->segura_reset = p->ignora = 0;
         return;
     }
     if (e == PAD_STATE_STABLE) configura(i);
     if (e != PAD_STATE_STABLE && e != PAD_STATE_FINDCTP1) return;
-    if (padRead(i, 0, &st) == 0) return;
+    if (padRead(i, 0, &st) == 0 || st.ok != 0) return;
 
     p->conectado = 1;
     p->modo_ant = p->modo;
@@ -441,7 +443,8 @@ static void le_porta(int i)
     } else {
         p->segura_reset = 0;
     }
-    if (p->ignora && p->bt == 0) p->ignora = 0;
+    /* revisão 2: basta soltar SELECT e START (um botão preso num controle com defeito não trava a lista) */
+    if (p->ignora && !(p->bt & (PAD_SELECT | PAD_START))) p->ignora = 0;
     if (!p->ignora) {
         p->testados |= p->bt;
         if ((p->modo >> 4) == 7) {
@@ -494,10 +497,11 @@ static u8 buf_grava[32768] __attribute__((aligned(64)));
 static u8 buf_le[32768] __attribute__((aligned(64)));
 enum { O_LER = 0x0001, O_ESCREVER_CRIAR = 0x0002 | 0x0200 };
 
+/* espera o pedido do cartão; -999 se não havia pedido (a chamada mc* foi recusada) */
 static int mc_espera(void)
 {
-    int cmd, r;
-    mcSync(0, &cmd, &r);
+    int cmd = 0, r = -999;
+    if (mcSync(0, &cmd, &r) < 0) return -999;
     return r;
 }
 
@@ -521,7 +525,7 @@ static void atualiza_cartao(int i)
         if (mc_tipo == MC_TYPE_PS2 && mc_fmt) {
             if (mcGetDir(i, 0, "/*", 0, 64, tabela) == 0) {
                 n = mc_espera();
-                m->saves = 0;
+                if (n >= 0) m->saves = 0;
                 for (k = 0; k < n && k < 64; k++)
                     if ((tabela[k].AttrFile & MC_ATTR_SUBDIR) && tabela[k].EntryName[0] != '.') m->saves++;
             }
@@ -559,17 +563,16 @@ static void teste_cartao(int i)
         buf_grava[k] = (u8)((k * 7 + i * 13 + quadro) ^ (k >> 8));
     memset(buf_le, 0, sizeof(buf_le));
 
-    mcMkDir(i, 0, pasta);
-    r = mc_espera();
-    if (r < 0 && r != -4) { m->teste = -1; sprintf(m->msg, "não criou a pasta (erro %d)", r); return; }
+    /* revisão: a pasta tem de ser criada AGORA; se já existe (-4), pode ser de outra pessoa: não mexe */
+    r = mcMkDir(i, 0, pasta) == 0 ? mc_espera() : -999;
+    if (r == -4) { m->teste = 2; strcpy(m->msg, "já existe a pasta RGTESTE"); return; }
+    if (r < 0) { m->teste = -1; sprintf(m->msg, "não criou a pasta (erro %d)", r); return; }
 
-    mcOpen(i, 0, arq, O_ESCREVER_CRIAR);
-    fd = mc_espera();
+    fd = mcOpen(i, 0, arq, O_ESCREVER_CRIAR) == 0 ? mc_espera() : -999;
     if (fd < 0) { m->teste = -1; sprintf(m->msg, "não abriu para gravar (%d)", fd); goto limpa; }
     t0 = ciclos();
     for (off = 0; off < (int)sizeof(buf_grava); off += 8192) {
-        mcWrite(fd, buf_grava + off, 8192);
-        r = mc_espera();
+        r = mcWrite(fd, buf_grava + off, 8192) == 0 ? mc_espera() : -999;
         if (r != 8192) {
             mcClose(fd); mc_espera();
             m->teste = -1; sprintf(m->msg, "falha ao gravar (%d)", r);
@@ -580,13 +583,11 @@ static void teste_cartao(int i)
     mc_espera();
     t1 = ciclos();
 
-    mcOpen(i, 0, arq, O_LER);
-    fd = mc_espera();
+    fd = mcOpen(i, 0, arq, O_LER) == 0 ? mc_espera() : -999;
     if (fd < 0) { m->teste = -1; sprintf(m->msg, "não abriu para ler (%d)", fd); goto limpa; }
     t2 = ciclos();
     for (off = 0; off < (int)sizeof(buf_le); off += 8192) {
-        mcRead(fd, buf_le + off, 8192);
-        r = mc_espera();
+        r = mcRead(fd, buf_le + off, 8192) == 0 ? mc_espera() : -999;
         if (r != 8192) {
             mcClose(fd); mc_espera();
             m->teste = -1; sprintf(m->msg, "falha ao ler (%d)", r);
@@ -610,11 +611,10 @@ static void teste_cartao(int i)
     m->teste = 1;
     strcpy(m->msg, "OK");
 
-limpa:
-    mcDelete(i, 0, arq);
-    mc_espera();
-    mcDelete(i, 0, pasta);
-    mc_espera();
+limpa:   /* só chega aqui depois de criar a pasta: ela e o arquivo são do teste */
+    if (mcDelete(i, 0, arq) == 0) mc_espera();
+    r = mcDelete(i, 0, pasta) == 0 ? mc_espera() : -999;
+    if (r < 0 && m->teste == 1) { m->teste = -1; sprintf(m->msg, "não apagou a pasta RGTESTE (%d)", r); }
 }
 
 /* ------------------------------------------------------------------ desenho do controle */
@@ -853,16 +853,18 @@ static void painel_controle(float px, float py, const Porta *p, int idx)
     }
 
     /* progresso */
-    ok_bt = conta_bits(p->testados);
-    total = 16;
+    /* controle sem DualShock: 14 botões (sem L3/R3) e sem analógicos */
+    total = p->tem_dualshock ? 16 : 14;
+    ok_bt = conta_bits(p->testados & (p->tem_dualshock ? 0xFFFF : (u16)~(PAD_L3 | PAD_R3)));
     ok_an = conta_bits(p->extremos);
     {
-        float t = (ok_bt + ok_an) / (float)(total + 8), bx = px + 180, bw = W - 192;
+        float t = p->tem_dualshock ? (ok_bt + ok_an) / 24.0f : ok_bt / 14.0f, bx = px + 180, bw = W - 192;
         if (ok_bt == total && (ok_an == 8 || !p->tem_dualshock)) {
             texto(px + 12, py + 279, 1, 2, COR_VERDE, "TUDO TESTADO: OK!");
             t = 1;
         } else {
-            sprintf(s, "BOTÕES %d/16 · ANALÓG. %d/8", ok_bt, ok_an);
+            if (p->tem_dualshock) sprintf(s, "BOTÕES %d/16 · ANALÓG. %d/8", ok_bt, ok_an);
+            else sprintf(s, "BOTÕES %d/14", ok_bt);
             texto(px + 12, py + 279, 1, 2, COR_TEXTO, s);
         }
         caixa(bx, py + 284, bw, 8, 4, C(0x161A2E));
@@ -1054,9 +1056,12 @@ int main(int argc, char *argv[])
                 int t = M[i].teste, kg = M[i].kbs_grava, kl = M[i].kbs_le;
                 char msg[64];
                 strcpy(msg, M[i].msg);
+                int saves = M[i].saves;
                 atualiza_cartao(i);       /* espaço livre de novo, mantendo o resultado */
-                M[i].teste = t; M[i].kbs_grava = kg; M[i].kbs_le = kl;
-                strcpy(M[i].msg, msg);
+                if (M[i].presente && M[i].saves == saves) {   /* o mesmo cartão continua no slot */
+                    M[i].teste = t; M[i].kbs_grava = kg; M[i].kbs_le = kl;
+                    strcpy(M[i].msg, msg);
+                }
             }
         }
         mostra(0);
